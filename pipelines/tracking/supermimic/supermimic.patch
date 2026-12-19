@@ -1,0 +1,439 @@
+diff --git a/supermimic/env.py b/supermimic/env.py
+index 1cdba6f..5935a36 100644
+--- a/supermimic/env.py
++++ b/supermimic/env.py
+@@ -203,13 +203,19 @@ class TrackingSim:
+         S1 = self.state()
+         f1 = f + 1
+         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
+-        term = self.mdp.termination(S1, f1)
++        termination_terms = self.mdp.termination_terms(S1, f1)
++        term = termination_terms["height"] | termination_terms["tilt"]
+         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
+-        timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
++        clip_timeout = f1 >= clip_end
++        episode_timeout = ep_step + 1 >= self.max_episode_steps
++        timeout = clip_timeout | episode_timeout
+         done = term | timeout
+         out = {
+             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
+             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms,
++            "termination_terms": {
++                **termination_terms, "clip_end": clip_timeout, "episode_timeout": episode_timeout,
++            },
+         }  # fmt: skip
+         # bookkeeping
+         self.ep_disc_ret += (self.gamma ** ep_step.float()) * r
+diff --git a/supermimic/evaluate.py b/supermimic/evaluate.py
+index ff6cae6..b38e3fd 100644
+--- a/supermimic/evaluate.py
++++ b/supermimic/evaluate.py
+@@ -25,7 +25,9 @@ parser.add_argument("--run_dir", type=str, required=True)
+ parser.add_argument("--watch", action="store_true")
+ parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
+ parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
++parser.add_argument("--json_out", type=str, default=None, help="save full metrics including per-clip returns")
+ parser.add_argument("--motion_dir", type=str, default=os.path.join(REPO, "data", "lafan1_g1"))
++parser.add_argument("--lazy_ref_bodies", action="store_true")
+ parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
+ add_launcher_args(parser)
+ args = parser.parse_args()
+@@ -44,7 +46,7 @@ from supermimic.robot import default_joint_pos_list
+ torch.backends.cuda.matmul.allow_tf32 = True
+ dev = "cuda:0"
+ kin = G1Kinematics(dev)
+-motion = MotionLib.from_dir(args.motion_dir, kin, dev)
++motion = MotionLib.from_dir(args.motion_dir, kin, dev, precompute_bodies=not args.lazy_ref_bodies)
+ mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
+ C = len(motion.names)
+ 
+@@ -102,6 +104,9 @@ with launch_simulation(sim_cfg, args):
+     if args.ckpt:
+         ck = torch.load(args.ckpt, map_location=dev)
+         res = evaluate(env, ck, args.record)
++        if args.json_out:
++            os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
++            json.dump(res, open(args.json_out, "w"), indent=1)
+         print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
+         sys.exit(0)
+     out_csv = os.path.join(args.run_dir, "eval.csv")
+diff --git a/supermimic/mdp.py b/supermimic/mdp.py
+index 917e64b..e50b95a 100644
+--- a/supermimic/mdp.py
++++ b/supermimic/mdp.py
+@@ -107,15 +107,16 @@ class MDP:
+         p, R, v, w, q, qd = S
+         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
+         rp, rR = m.root_p[f], m.root_R[f]
++        ref_body_p, ref_body_R, ref_body_v, ref_body_w = m.body_state(f)
+         # reference bodies re-anchored to the robot's root (xy + yaw), as in BeyondMimic
+         dR = yaw_mat(R @ rR.transpose(-1, -2))
+         anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+-        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
+-        ref_bR = dR.unsqueeze(-3) @ m.body_R[f]
++        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (ref_body_p - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
++        ref_bR = dR.unsqueeze(-3) @ ref_body_R
+         e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
+         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
+-        e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
+-        e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
++        e_lv = ((ref_body_v - bv) ** 2).sum(-1).mean(-1)
++        e_av = ((ref_body_w - bw) ** 2).sum(-1).mean(-1)
+         e_rp = ((rp - p) ** 2).sum(-1)
+         e_ro = rot_angle_sq(rR, R)
+         r_track = (
+@@ -126,26 +127,52 @@ class MDP:
+             + 0.5 * torch.exp(-e_rp / c.root_pos_std**2)
+             + 0.5 * torch.exp(-e_ro / c.root_ori_std**2)
+         )
++        r_body_pos = torch.exp(-e_pos / c.body_pos_std**2) * CONTROL_DT
++        r_body_ori = torch.exp(-e_ori / c.body_ori_std**2) * CONTROL_DT
++        r_body_linvel = torch.exp(-e_lv / c.body_linvel_std**2) * CONTROL_DT
++        r_body_angvel = torch.exp(-e_av / c.body_angvel_std**2) * CONTROL_DT
++        r_root_pos = 0.5 * torch.exp(-e_rp / c.root_pos_std**2) * CONTROL_DT
++        r_root_ori = 0.5 * torch.exp(-e_ro / c.root_ori_std**2) * CONTROL_DT
+         r_rate = ((a - a_prev) ** 2).sum(-1)
+         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
+         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+         if terms:
+             return r, {
+                 "track": r_track * CONTROL_DT,
++                "body_pos": r_body_pos,
++                "body_ori": r_body_ori,
++                "body_linvel": r_body_linvel,
++                "body_angvel": r_body_angvel,
++                "root_pos": r_root_pos,
++                "root_ori": r_root_ori,
++                "action_rate_penalty": c.w_action_rate * r_rate * CONTROL_DT,
++                "joint_limit_penalty": c.w_joint_limit * r_lim * CONTROL_DT,
+                 "e_body_pos": e_pos,
+                 "e_body_ori": e_ori,
++                "e_body_linvel": e_lv,
++                "e_body_angvel": e_av,
+                 "e_root_pos": e_rp,
++                "e_root_ori": e_ro,
+                 "action_rate": r_rate,
+                 "joint_limit": r_lim,
+             }
+         return r
+ 
+-    def termination(self, S, f) -> torch.Tensor:
++    def termination_terms(self, S, f) -> dict[str, torch.Tensor]:
+         p, R = S[0], S[1]
+         rp, rR = self.motion.root_p[f], self.motion.root_R[f]
+         e_z = (rp[..., 2] - p[..., 2]).abs()
+         e_tilt = (rR[..., 2, 2] - R[..., 2, 2]).abs()
+-        return (e_z > self.cfg.term_height) | (e_tilt > self.cfg.term_tilt)
++        return {
++            "height": e_z > self.cfg.term_height,
++            "tilt": e_tilt > self.cfg.term_tilt,
++            "height_error": e_z,
++            "tilt_error": e_tilt,
++        }
++
++    def termination(self, S, f) -> torch.Tensor:
++        terms = self.termination_terms(S, f)
++        return terms["height"] | terms["tilt"]
+ 
+     def soft_termination(self, S, f, tz: float = 0.02, tt: float = 0.04) -> torch.Tensor:
+         """Differentiable termination probability for imagined rollouts."""
+@@ -163,9 +190,10 @@ class MDP:
+         Ht = yaw_mat(R).transpose(-1, -2)
+         rp, rR = m.root_p[f], m.root_R[f]
+         bp = self.kin.forward(p, R, v, w, q, qd)[0]
++        ref_body_p = m.body_state(f)[0]
+         dR = yaw_mat(R @ rR.transpose(-1, -2))
+         anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+-        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
++        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (ref_body_p - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
+         e_body = (Ht.unsqueeze(-3) @ (ref_bp - bp).unsqueeze(-1)).squeeze(-1).flatten(-2)
+         e_root = (Ht @ (rp - p).unsqueeze(-1)).squeeze(-1)
+         return torch.cat((invariant_features(S), m.q[f] - q, e_body, e_root, xi_n, wm_goal), -1)
+diff --git a/supermimic/motion.py b/supermimic/motion.py
+index 4c39ab6..43c895c 100644
+--- a/supermimic/motion.py
++++ b/supermimic/motion.py
+@@ -20,9 +20,20 @@ ACTOR_GOAL_DIM = GOAL_FRAMES * (29 + 29 + 3 + 3 + 3 + 6)
+ WM_GOAL_DIM = ACTOR_GOAL_DIM + GOAL_FRAMES * 3
+ 
+ 
++def _reset_bin_count(clip_length: int) -> int:
++    """Number of reset bins whose starts are strictly before the final frame."""
++    if clip_length < 2:
++        raise ValueError(f"motion clips need at least 2 frames, got {clip_length}")
++    # The final reference frame can be a target but cannot be a reset start:
++    # step() evaluates frame f+1 before applying the clip-end termination.
++    return int(np.ceil((clip_length - 1) / BIN_FRAMES))
++
++
+ class MotionLib:
+-    def __init__(self, files: list[str], kin: G1Kinematics, device: str, src_fps: float = 30.0):
++    def __init__(self, files: list[str], kin: G1Kinematics, device: str,
++                 src_fps: float = 30.0, precompute_bodies: bool = True):
+         self.device = device
++        self.kin = kin
+         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
+         ps, qs, js = [], [], []
+         lens = []
+@@ -62,13 +73,17 @@ class MotionLib:
+         cat = lambda xs: torch.cat(xs).to(device)  # noqa: E731
+         self.root_p, self.root_R, self.root_v, self.root_w = cat(root_p), cat(root_R), cat(root_v), cat(root_w)
+         self.q, self.qd = cat(jq), cat(jqd)
+-        with torch.no_grad():
+-            bp, bR, bv, bw = [], [], [], []
+-            for s in range(0, self.num_frames, 65536):
+-                e = min(s + 65536, self.num_frames)
+-                out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
+-                bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
+-            self.body_p, self.body_R, self.body_v, self.body_w = torch.cat(bp), torch.cat(bR), torch.cat(bv), torch.cat(bw)
++        self.precompute_bodies = precompute_bodies
++        if precompute_bodies:
++            with torch.no_grad():
++                bp, bR, bv, bw = [], [], [], []
++                for s in range(0, self.num_frames, 65536):
++                    e = min(s + 65536, self.num_frames)
++                    out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
++                    bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
++                self.body_p, self.body_R, self.body_v, self.body_w = torch.cat(bp), torch.cat(bR), torch.cat(bv), torch.cat(bw)
++        else:
++            self.body_p = self.body_R = self.body_v = self.body_w = None
+         # per-frame static goal parts: q, qd, root velocities in the root frame
+         Rt = self.root_R.transpose(-1, -2)
+         self.root_v_local = (Rt @ self.root_v.unsqueeze(-1)).squeeze(-1)
+@@ -77,7 +92,7 @@ class MotionLib:
+         # 1 s bins
+         bin_clip, bin_start = [], []
+         for c in range(len(lens)):
+-            nb = int(np.ceil(lens[c] / BIN_FRAMES))
++            nb = _reset_bin_count(lens[c])
+             for b in range(nb):
+                 bin_clip.append(c)
+                 bin_start.append(int(self.clip_start[c]) + b * BIN_FRAMES)
+@@ -92,9 +107,17 @@ class MotionLib:
+             self.frame_bin[s:e] = b
+ 
+     @staticmethod
+-    def from_dir(path: str, kin: G1Kinematics, device: str) -> MotionLib:
++    def from_dir(path: str, kin: G1Kinematics, device: str, precompute_bodies: bool = True) -> MotionLib:
+         files = sorted(glob.glob(os.path.join(path, "*.csv")))
+-        return MotionLib(files, kin, device)
++        if not files:
++            raise FileNotFoundError(f"no motion CSV files in {path}")
++        return MotionLib(files, kin, device, precompute_bodies=precompute_bodies)
++
++    def body_state(self, f: torch.Tensor):
++        """Reference tracked-body state, precomputed or evaluated lazily for large libraries."""
++        if self.precompute_bodies:
++            return self.body_p[f], self.body_R[f], self.body_v[f], self.body_w[f]
++        return self.kin.forward(*self.ref_state(f))
+ 
+     def future_frames(self, f: torch.Tensor, K: int) -> torch.Tensor:
+         """Frames f+1..f+K clamped to the clip's last frame, shape (B, K)."""
+diff --git a/supermimic/train.py b/supermimic/train.py
+index c43277a..28fc296 100644
+--- a/supermimic/train.py
++++ b/supermimic/train.py
+@@ -38,12 +38,18 @@ parser.add_argument("--lr_decay_iters", type=int, default=250_000)
+ parser.add_argument("--ckpt_every", type=int, default=2000)
+ parser.add_argument("--log_every", type=int, default=50)
+ parser.add_argument("--motion_dir", type=str, default=os.path.join(REPO, "data", "lafan1_g1"))
++parser.add_argument("--lazy_ref_bodies", action="store_true",
++                    help="compute reference body FK on demand to fit very large motion libraries")
+ parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
+ parser.add_argument("--seed", type=int, default=0)
+ parser.add_argument("--resume", type=str, default=None)
+ parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+ parser.add_argument("--optimizer", type=str, default="adam", choices=["adam", "muon"],
+                     help="muon: Muon on hidden Linear weights, Adam on the rest")
++parser.add_argument("--wandb", action="store_true", help="log training metrics and checkpoints to Weights & Biases")
++parser.add_argument("--wandb_project", type=str, default="supermimic")
++parser.add_argument("--wandb_entity", type=str, default=None)
++parser.add_argument("--wandb_name", type=str, default=None)
+ add_launcher_args(parser)
+ args = parser.parse_args()
+ 
+@@ -59,6 +65,31 @@ import supermimic.networks as networks
+ from supermimic.networks import Critic, Policy, WorldModel
+ from supermimic.robot import default_joint_pos_list
+ 
++REWARD_TERM_KEYS = (
++    "track", "body_pos", "body_ori", "body_linvel", "body_angvel", "root_pos", "root_ori",
++    "action_rate_penalty", "joint_limit_penalty",
++)
++ERROR_KEYS = (
++    "e_body_pos", "e_body_ori", "e_body_linvel", "e_body_angvel", "e_root_pos", "e_root_ori",
++    "action_rate", "joint_limit",
++)
++TERMINATION_REASON_KEYS = ("height", "tilt", "clip_end", "episode_timeout")
++TERMINATION_ERROR_KEYS = ("height_error", "tilt_error")
++BASE_LOG_COLUMNS = (
++    "iteration", "wall_h", "sim_steps", "wm_loss", "wm_err8", "pi_loss", "v_loss",
++    "imag_rew", "pi_gradnorm", "imag_survival", "sim_rew", "ep_len", "ep_ret_norm",
++    "term_frac", "it_per_s", "lr",
++)
++DETAIL_LOG_COLUMNS = (
++    *(f"reward/{key}" for key in REWARD_TERM_KEYS),
++    *(f"error/{key}" for key in ERROR_KEYS),
++    "termination/failure_frac_done",
++    *(f"termination/{key}_frac_done" for key in TERMINATION_REASON_KEYS),
++    "termination/done_rate_steps", "termination/failure_rate_steps",
++    *(f"termination/{key}" for key in TERMINATION_ERROR_KEYS),
++)
++LOG_COLUMNS = BASE_LOG_COLUMNS + DETAIL_LOG_COLUMNS
++
+ torch.backends.cuda.matmul.allow_tf32 = True
+ torch.backends.cudnn.allow_tf32 = True
+ torch.manual_seed(args.seed)
+@@ -66,9 +97,23 @@ networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
+ dev = "cuda:0"
+ os.makedirs(args.log_dir, exist_ok=True)
+ json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
++wandb_run = None
++if args.wandb:
++    try:
++        import wandb
++    except ImportError as exc:
++        raise RuntimeError("--wandb requires the wandb package (pip install wandb)") from exc
++    wandb_run = wandb.init(
++        project=args.wandb_project,
++        entity=args.wandb_entity,
++        name=args.wandb_name or os.path.basename(os.path.abspath(args.log_dir)),
++        config=vars(args),
++        dir=args.log_dir,
++        resume="allow",
++    )
+ 
+ kin = G1Kinematics(dev)
+-motion = MotionLib.from_dir(args.motion_dir, kin, dev)
++motion = MotionLib.from_dir(args.motion_dir, kin, dev, precompute_bodies=not args.lazy_ref_bodies)
+ mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
+ Hh, HZ = args.hist, args.horizon
+ CRITIC_IN = INV_DIM + CRITIC_EXTRA + WM_GOAL_DIM
+@@ -296,18 +341,30 @@ with launch_simulation(sim_cfg, args):
+             wm.out_norm.update(wm.targets(S0, S1))
+             sim_steps += args.num_envs
+             stats["r"].append(out["r"].mean() / 0.1)
++            for key in REWARD_TERM_KEYS:
++                stats[f"reward_{key}"].append(out["terms"][key].mean())
++            for key in ERROR_KEYS:
++                stats[f"error_{key}"].append(out["terms"][key].mean())
++            for key in TERMINATION_REASON_KEYS:
++                stats[f"termination_{key}"].append(out["termination_terms"][key].float().sum())
++            for key in TERMINATION_ERROR_KEYS:
++                stats[f"termination_{key}"].append(out["termination_terms"][key].mean())
++            stats["samples"].append(out["done"].numel())
++            stats["term"].append(out["term"].float().sum())
++            stats["done"].append(out["done"].float().sum())
+             if "ep_len" in out:
+                 stats["ep_len"].append(out["ep_len"].mean())
+                 stats["ep_ret"].append(out["ep_ret_norm"].mean())
+-                stats["term"].append(out["term"].float().sum())
+-                stats["done"].append(out["done"].float().sum())
+ 
+-    stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
++    stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": [], "samples": []}
++    stats.update({f"reward_{key}": [] for key in REWARD_TERM_KEYS})
++    stats.update({f"error_{key}": [] for key in ERROR_KEYS})
++    stats.update({f"termination_{key}": [] for key in (*TERMINATION_REASON_KEYS, *TERMINATION_ERROR_KEYS)})
+     if buffer.size < args.wm_window:
+         collect(max(args.warmup_steps, args.wm_window), stats)
+     log_f = open(os.path.join(args.log_dir, "train_log.csv"), "a")
+     if start_it == 0:
+-        log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr\n")
++        log_f.write(",".join(LOG_COLUMNS) + "\n")
+     t_start = time.time() - wall_offset
+     t_log = time.time()
+     step_acc = 0.0
+@@ -342,13 +399,29 @@ with launch_simulation(sim_cfg, args):
+             ips = args.log_every / (time.time() - t_log)
+             t_log = time.time()
+             wall_h = (time.time() - t_start) / 3600
+-            term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
++            done_count = sum(float(v) for v in stats["done"])
++            term_count = sum(float(v) for v in stats["term"])
++            sample_count = sum(float(v) for v in stats["samples"])
++            term_frac = float(term_count / max(done_count, 1))
+             row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
+                    mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean(stats["ep_len"]), mean(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
+-            log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
++            detail_row = [
++                *(mean(stats[f"reward_{key}"]) for key in REWARD_TERM_KEYS),
++                *(mean(stats[f"error_{key}"]) for key in ERROR_KEYS),
++                term_frac,
++                *(sum(float(v) for v in stats[f"termination_{key}"]) / max(done_count, 1)
++                  for key in TERMINATION_REASON_KEYS),
++                done_count / max(sample_count, 1), term_count / max(sample_count, 1),
++                *(mean(stats[f"termination_{key}"]) for key in TERMINATION_ERROR_KEYS),
++            ]
++            full_row = row + detail_row
++            log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in full_row) + "\n")
+             log_f.flush()
++            if wandb_run is not None:
++                wandb_run.log(dict(zip(LOG_COLUMNS, full_row)), step=it + 1)
+             print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
+-                  f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
++                  f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} "
++                  f"height {detail_row[-8]:.2f} tilt {detail_row[-7]:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
+             stats = {k: [] for k in stats}
+             agg = {k: [] for k in agg}
+         if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
+@@ -363,3 +436,5 @@ with launch_simulation(sim_cfg, args):
+             path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
+             torch.save(small, path + ".tmp")
+             os.replace(path + ".tmp", path)
++            if wandb_run is not None and it + 1 == args.iterations:
++                wandb_run.log_artifact(path, name=f"checkpoint-{it + 1:06d}", type="model")
+diff --git a/tools/test_env.py b/tools/test_env.py
+index e654972..61cce58 100644
+--- a/tools/test_env.py
++++ b/tools/test_env.py
+@@ -10,6 +10,10 @@ from isaaclab.app import add_launcher_args, launch_simulation
+ 
+ parser = argparse.ArgumentParser()
+ parser.add_argument("--num_envs", type=int, default=64)
++parser.add_argument(
++    "--motion_dir", type=str,
++    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "lafan1_g1"),
++)
+ add_launcher_args(parser)
+ args = parser.parse_args()
+ 
+@@ -25,7 +29,7 @@ from supermimic.rotations import quat_to_mat, rot_angle_sq
+ dev = "cuda:0"
+ kin = G1Kinematics(dev)
+ t0 = time.time()
+-motion = MotionLib.from_dir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "lafan1_g1"), kin, dev)
++motion = MotionLib.from_dir(args.motion_dir, kin, dev)
+ print(f"motion: {len(motion.names)} clips, {motion.num_frames} frames ({motion.num_frames * 0.02 / 3600:.2f} h), bins {motion.num_bins}, load {time.time() - t0:.1f}s")
+ mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
+ sim_cfg = make_sim(dev, args)
+diff --git a/tools/test_motion_goal.py b/tools/test_motion_goal.py
+index b192157..bfbb9a4 100644
+--- a/tools/test_motion_goal.py
++++ b/tools/test_motion_goal.py
+@@ -4,7 +4,7 @@ import unittest
+ 
+ import torch
+ 
+-from supermimic.motion import ACTOR_GOAL_DIM, GOAL_FRAMES, GOAL_STRIDE, WM_GOAL_DIM, MotionLib
++from supermimic.motion import ACTOR_GOAL_DIM, BIN_FRAMES, GOAL_FRAMES, GOAL_STRIDE, WM_GOAL_DIM, MotionLib, _reset_bin_count
+ 
+ PER_FRAME = 29 + 29 + 3 + 3 + 3 + 6  # q, 0.1*qd, ref displacement, ref v, ref w, rel ori
+ VEL = (slice(29, 58), slice(61, 67))  # 0.1*qd and ref root v, w within one frame
+@@ -101,6 +101,16 @@ class MotionGoalTest(unittest.TestCase):
+         for actual, expected in zip(lib.ref_state(frames), before):
+             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+ 
++    def test_reset_bins_never_start_on_final_frame(self):
++        # The old ceil(length / BIN_FRAMES) formula created an extra zero-span
++        # bin for lengths 50*k+1, eventually making step() query f+1 OOB.
++        for length in (2, 50, 51, 52, 100, 101, 102, 1701):
++            count = _reset_bin_count(length)
++            starts = [b * BIN_FRAMES for b in range(count)]
++            self.assertTrue(starts)
++            self.assertLess(starts[-1], length - 1)
++            self.assertTrue(all(min(s + BIN_FRAMES, length - 1) > s for s in starts))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

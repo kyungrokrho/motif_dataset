@@ -1,0 +1,171 @@
+diff --git a/scripts/play.py b/scripts/play.py
+index 98f45fc..67a49b9 100644
+--- a/scripts/play.py
++++ b/scripts/play.py
+@@ -12,7 +12,7 @@ import tyro
+ from mjlab.envs import ManagerBasedRlEnv
+ from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
+ from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg, load_runner_cls
+-from mjlab.tasks.tracking.mdp import MotionCommandCfg
++from src.tasks.tracking.mdp import MotionCommandCfg
+ from mjlab.utils.os import get_wandb_checkpoint_path
+ from mjlab.utils.torch import configure_torch_backends
+ from mjlab.utils.wrappers import VideoRecorder
+diff --git a/scripts/train.py b/scripts/train.py
+index f727e28..98b00c2 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -13,7 +13,7 @@ import tyro
+ from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
+ from mjlab.rl import MjlabOnPolicyRunner, RslRlBaseRunnerCfg, RslRlVecEnvWrapper
+ from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg, load_runner_cls
+-from mjlab.tasks.tracking.mdp import MotionCommandCfg
++from src.tasks.tracking.mdp import MotionCommandCfg
+ from mjlab.utils.gpu import select_gpus
+ from mjlab.utils.os import dump_yaml, get_checkpoint_path
+ from mjlab.utils.torch import configure_torch_backends
+diff --git a/src/tasks/tracking/config/g1/env_cfgs.py b/src/tasks/tracking/config/g1/env_cfgs.py
+index 6eedfe4..e806ab0 100644
+--- a/src/tasks/tracking/config/g1/env_cfgs.py
++++ b/src/tasks/tracking/config/g1/env_cfgs.py
+@@ -8,7 +8,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
+ from mjlab.envs.mdp.actions import JointPositionActionCfg
+ from mjlab.managers.observation_manager import ObservationGroupCfg
+ from mjlab.sensor import ContactMatch, ContactSensorCfg
+-from mjlab.tasks.tracking.mdp import MotionCommandCfg
++from src.tasks.tracking.mdp import MotionCommandCfg
+ 
+ from src.tasks.tracking.tracking_env_cfg import make_tracking_env_cfg
+ 
+diff --git a/src/tasks/tracking/config/g1_23dof/env_cfgs.py b/src/tasks/tracking/config/g1_23dof/env_cfgs.py
+index 042c70e..903de64 100644
+--- a/src/tasks/tracking/config/g1_23dof/env_cfgs.py
++++ b/src/tasks/tracking/config/g1_23dof/env_cfgs.py
+@@ -8,7 +8,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
+ from mjlab.envs.mdp.actions import JointPositionActionCfg
+ from mjlab.managers.observation_manager import ObservationGroupCfg
+ from mjlab.sensor import ContactMatch, ContactSensorCfg
+-from mjlab.tasks.tracking.mdp import MotionCommandCfg
++from src.tasks.tracking.mdp import MotionCommandCfg
+ 
+ from src.tasks.tracking.tracking_env_cfg import make_tracking_env_cfg
+ 
+diff --git a/src/tasks/tracking/mdp/commands.py b/src/tasks/tracking/mdp/commands.py
+index f4bad44..33abc83 100644
+--- a/src/tasks/tracking/mdp/commands.py
++++ b/src/tasks/tracking/mdp/commands.py
+@@ -54,6 +54,34 @@ class MotionLoader:
+     self.body_lin_vel_w = self._body_lin_vel_w[:, self._body_indexes]
+     self.body_ang_vel_w = self._body_ang_vel_w[:, self._body_indexes]
+     self.time_step_total = self.joint_pos.shape[0]
++    # A bundle concatenates several clips; clip_starts and clip_lengths give
++    # their frame ranges. A file without them is one clip.
++    self.clip_starts = torch.tensor(
++      np.asarray(data.get("clip_starts", np.array([0])), dtype=np.int64),
++      dtype=torch.long,
++      device=device,
++    )
++    self.clip_lengths = torch.tensor(
++      np.asarray(
++        data.get("clip_lengths", np.array([self.time_step_total])), dtype=np.int64
++      ),
++      dtype=torch.long,
++      device=device,
++    )
++    if self.clip_starts.shape != self.clip_lengths.shape or self.clip_starts.ndim != 1:
++      raise ValueError("clip_starts and clip_lengths must be matching 1-D arrays")
++    if torch.any(self.clip_lengths <= 0):
++      raise ValueError("clip_lengths must be positive")
++    if torch.any(self.clip_starts < 0) or torch.any(
++      self.clip_starts + self.clip_lengths > self.time_step_total
++    ):
++      raise ValueError("clip ranges must lie inside the concatenated motion")
++    self.clip_names = tuple(
++      str(name)
++      for name in data.get("clip_names", np.array(["motion"], dtype=str))
++    )
++    if len(self.clip_names) != len(self.clip_starts):
++      raise ValueError("clip_names must match clip_starts")
+ 
+ 
+ class MotionCommand(CommandTerm):
+@@ -78,6 +106,7 @@ class MotionCommand(CommandTerm):
+       self.cfg.motion_file, self.body_indexes, device=self.device
+     )
+     self.time_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
++    self.motion_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+     self.body_pos_relative_w = torch.zeros(
+       self.num_envs, len(cfg.body_names), 3, device=self.device
+     )
+@@ -244,6 +273,8 @@ class MotionCommand(CommandTerm):
+     )
+ 
+   def _adaptive_sampling(self, env_ids: torch.Tensor):
++    if len(self.motion.clip_starts) != 1:
++      raise ValueError("adaptive sampling is not supported for multi-motion bundles")
+     episode_failed = self._env.termination_manager.terminated[env_ids]
+     if torch.any(episode_failed):
+       current_bin_index = torch.clamp(
+@@ -287,16 +318,27 @@ class MotionCommand(CommandTerm):
+     self.metrics["sampling_top1_bin"][:] = imax.float() / self.bin_count
+ 
+   def _uniform_sampling(self, env_ids: torch.Tensor):
+-    self.time_steps[env_ids] = torch.randint(
+-      0, self.motion.time_step_total, (len(env_ids),), device=self.device
++    motion_ids = torch.randint(
++      0, len(self.motion.clip_starts), (len(env_ids),), device=self.device
+     )
++    starts = self.motion.clip_starts[motion_ids]
++    lengths = self.motion.clip_lengths[motion_ids]
++    local_steps = torch.floor(
++      torch.rand(len(env_ids), device=self.device) * lengths.float()
++    ).long()
++    self.motion_ids[env_ids] = motion_ids
++    self.time_steps[env_ids] = starts + local_steps
+     self.metrics["sampling_entropy"][:] = 1.0  # Maximum entropy for uniform.
+     self.metrics["sampling_top1_prob"][:] = 1.0 / self.bin_count
+     self.metrics["sampling_top1_bin"][:] = 0.5  # No specific bin preference.
+ 
+   def _resample_command(self, env_ids: torch.Tensor):
+     if self.cfg.sampling_mode == "start":
+-      self.time_steps[env_ids] = 0
++      motion_ids = torch.randint(
++        0, len(self.motion.clip_starts), (len(env_ids),), device=self.device
++      )
++      self.motion_ids[env_ids] = motion_ids
++      self.time_steps[env_ids] = self.motion.clip_starts[motion_ids]
+     elif self.cfg.sampling_mode == "uniform":
+       self._uniform_sampling(env_ids)
+     else:
+@@ -364,7 +406,11 @@ class MotionCommand(CommandTerm):
+ 
+   def _update_command(self):
+     self.time_steps += 1
+-    env_ids = torch.where(self.time_steps >= self.motion.time_step_total)[0]
++    clip_ends = (
++      self.motion.clip_starts[self.motion_ids]
++      + self.motion.clip_lengths[self.motion_ids]
++    )
++    env_ids = torch.where(self.time_steps >= clip_ends)[0]
+     if env_ids.numel() > 0:
+       self._resample_command(env_ids)
+ 
+diff --git a/src/tasks/tracking/tracking_env_cfg.py b/src/tasks/tracking/tracking_env_cfg.py
+index 3356c17..83c01b2 100644
+--- a/src/tasks/tracking/tracking_env_cfg.py
++++ b/src/tasks/tracking/tracking_env_cfg.py
+@@ -21,13 +21,12 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
+ from mjlab.managers.termination_manager import TerminationTermCfg
+ from mjlab.scene import SceneCfg
+ from mjlab.sim import MujocoCfg, SimulationCfg
+-from mjlab.tasks.tracking import mdp
+-from mjlab.tasks.tracking.mdp import MotionCommandCfg
+ from mjlab.terrains import TerrainEntityCfg
+ from mjlab.utils.noise import UniformNoiseCfg as Unoise
+ from mjlab.viewer import ViewerConfig
+ 
+ import src.tasks.tracking.mdp as mdp
++from src.tasks.tracking.mdp import MotionCommandCfg
+ 
+ VELOCITY_RANGE = {
+   "x": (-0.5, 0.5),
