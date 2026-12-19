@@ -10,6 +10,7 @@ dist/
 /prepared/
 /models/smplx/
 /.cache/
+third_party/
 .env
 .env.*
 !.env.example

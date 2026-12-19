@@ -1,0 +1,855 @@
+diff --git a/src/holosoma_retargeting/holosoma_retargeting/src/interaction_mesh_retargeter.py b/src/holosoma_retargeting/holosoma_retargeting/src/interaction_mesh_retargeter.py
+index a5ed66e..e7a329e 100644
+--- a/src/holosoma_retargeting/holosoma_retargeting/src/interaction_mesh_retargeter.py
++++ b/src/holosoma_retargeting/holosoma_retargeting/src/interaction_mesh_retargeter.py
+@@ -51,6 +51,7 @@ class InteractionMeshRetargeter:
+         activate_foot_sticking: bool = True,
+         activate_obj_non_penetration: bool = True,
+         activate_joint_limits: bool = True,
++        activate_joint_equalities: bool = False,
+         step_size: float = 0.2,
+         collision_detection_threshold: float = 0.1,
+         penetration_tolerance: float = 1e-3,
+@@ -61,6 +62,16 @@ class InteractionMeshRetargeter:
+         debug: bool = False,
+         w_nominal_tracking_init: float = 5.0,
+         nominal_tracking_tau: float = 10.0,
++        initial_iterations: int = 50,
++        iterations_per_frame: int = 10,
++        checkpoint_interval: int = 0,
++        self_collision_slack_weight: float | None = None,
++        self_collision_slack_tiers: tuple[tuple[float, float], ...] | None = None,
++        mujoco_model: mujoco.MjModel | None = None,
++        locked_extra_qpos: np.ndarray | None = None,
++        collision_exclude_substrings: tuple[str, ...] | list[str] | None = None,
++        collision_partner_substrings: tuple[str, ...] | list[str] | None = None,
++        laplacian_joint_weights: dict[str, float] | None = None,
+     ):
+         """This kinematic retargeter solves the diffIK problem with hard constraints in SQP style.
+         During each SQP iteration, the problem is solved with the following constraints and costs:
+@@ -82,6 +93,13 @@ class InteractionMeshRetargeter:
+             foot_sticking_tolerance: tolerance for foot sticking constraints in x, y.
+             foot_lock: configuration for explicit frame-range based foot locking constraints.
+             nominal_tracking_tau: the time constant for the nominal tracking cost.
++            mujoco_model: optional prebuilt MuJoCo model (e.g. a robot with an articulated object).
++            locked_extra_qpos: optional (T, n_extra) qpos injected after the robot
++                slice each frame and held fixed (articulated object lock).
++            collision_exclude_substrings: robot geom names containing any of these
++                are skipped for non-penetration (e.g. foot spheres, rubber hands).
++            collision_partner_substrings: extra env/object geom name markers used as
++                non-penetration partners besides ground/OBJECT_NAME.
+         """
+ 
+         self.robot_model_path = task_constants.ROBOT_URDF_FILE
+@@ -91,6 +109,7 @@ class InteractionMeshRetargeter:
+         self.activate_foot_sticking = activate_foot_sticking
+         self.activate_obj_non_penetration = activate_obj_non_penetration
+         self.activate_joint_limits = activate_joint_limits
++        self.activate_joint_equalities = activate_joint_equalities
+         self.foot_links = dict(zip(task_constants.FOOT_STICKING_LINKS, task_constants.FOOT_STICKING_LINKS))
+         self.penetration_tolerance = penetration_tolerance
+         self.step_size = step_size
+@@ -98,7 +117,23 @@ class InteractionMeshRetargeter:
+         self.debug = debug
+         self.demo_joints = task_constants.DEMO_JOINTS
+         self.laplacian_match_links = task_constants.JOINTS_MAPPING
++        self.laplacian_joint_weights = (
++            None
++            if laplacian_joint_weights is None
++            else {str(key): float(value) for key, value in laplacian_joint_weights.items()}
++        )
++        if self.laplacian_joint_weights is not None:
++            unknown_weight_keys = set(self.laplacian_joint_weights) - set(self.laplacian_match_links)
++            if unknown_weight_keys:
++                raise ValueError(
++                    "Laplacian joint weights contain unknown keys: "
++                    + ", ".join(sorted(unknown_weight_keys))
++                )
++            if any(value < 0.0 for value in self.laplacian_joint_weights.values()):
++                raise ValueError("Laplacian joint weights must be non-negative")
+         self.task_constants = task_constants
++        self._collision_exclude_substrings = tuple(collision_exclude_substrings or ())
++        self._collision_partner_substrings = tuple(collision_partner_substrings or ())
+ 
+         self.smplh_mapped_joint_indices = [self.demo_joints.index(name) for name in self.laplacian_match_links]
+ 
+@@ -115,43 +150,84 @@ class InteractionMeshRetargeter:
+             self._setup_visualization()
+ 
+         # Load Mujoco model
+-        if self.object_name == "ground":
+-            robot_xml_path = self.robot_model_path.replace(".urdf", ".xml")
+-        elif self.object_name == "multi_boxes":
+-            robot_xml_path = self.task_constants.SCENE_XML_FILE
++        self.robot_nq = 7 + int(self.task_constants.ROBOT_DOF)
++        if mujoco_model is not None:
++            self.robot_model = mujoco_model
++            print(
++                "Loading robot model from prebuilt MjModel "
++                f"(nq={self.robot_model.nq}, nv={self.robot_model.nv})"
++            )
+         else:
+-            robot_xml_path = self.robot_model_path.replace(".urdf", "_w_" + self.object_name + ".xml")
++            if self.object_name == "ground":
++                robot_xml_path = self.robot_model_path.replace(".urdf", ".xml")
++            elif self.object_name == "multi_boxes":
++                robot_xml_path = self.task_constants.SCENE_XML_FILE
++            else:
++                robot_xml_path = self.robot_model_path.replace(".urdf", "_w_" + self.object_name + ".xml")
+ 
+-        self.robot_model = mujoco.MjModel.from_xml_path(robot_xml_path)
+-        print("Loading robot model from: ", robot_xml_path)
++            self.robot_model = mujoco.MjModel.from_xml_path(robot_xml_path)
++            print("Loading robot model from: ", robot_xml_path)
+ 
+         self.robot_data = mujoco.MjData(self.robot_model)
++        missing_bodies = [
++            body_name
++            for body_name in (
++                list(self.laplacian_match_links.values()) + list(self.foot_links.values())
++            )
++            if mujoco.mj_name2id(
++                self.robot_model, mujoco.mjtObj.mjOBJ_BODY, body_name
++            ) < 0
++        ]
++        if missing_bodies:
++            raise ValueError(
++                "Robot model is missing configured bodies: "
++                + ", ".join(sorted(set(missing_bodies)))
++            )
+         self._init_self_collision(self._self_collision_config)
+ 
+-        if self.robot_data.qpos.shape[0] > 7 + self.task_constants.ROBOT_DOF:
+-            self.has_dynamic_object = True
+-        else:
++        if locked_extra_qpos is not None:
++            locked_extra_qpos = np.asarray(locked_extra_qpos, dtype=np.float64)
++            if locked_extra_qpos.ndim != 2:
++                raise ValueError(
++                    f"locked_extra_qpos must have shape (T, n_extra), got {locked_extra_qpos.shape}"
++                )
++            extra_dim = int(locked_extra_qpos.shape[1])
++            if self.robot_model.nq != self.robot_nq + extra_dim:
++                raise ValueError(
++                    f"Model nq={self.robot_model.nq} incompatible with "
++                    f"robot_nq={self.robot_nq} + extra_dim={extra_dim}"
++                )
++            self.locked_extra_qpos = locked_extra_qpos
++            self.has_locked_extra = True
++            # Locked articulated object is not a free optimized rigid body.
+             self.has_dynamic_object = False
++        else:
++            self.locked_extra_qpos = None
++            self.has_locked_extra = False
++            self.has_dynamic_object = self.robot_model.nq > self.robot_nq
+ 
+         self.nq = self.robot_model.nq
+ 
+         self.q_a_init_idx = q_a_init_idx
+-        self.q_a_indices = np.arange(7 + self.q_a_init_idx, 7 + self.task_constants.ROBOT_DOF)
++        self.q_a_indices = np.arange(7 + self.q_a_init_idx, self.robot_nq)
+ 
+         self.nq_a = len(self.q_a_indices)
+ 
+-        # Create complete limits with floating base (-inf, inf) and actuated joint limits
+-        n_floating_base = 7
+-        joint_names = [self.robot_model.joint(i).name for i in range(self.robot_model.njnt)]
+-        actuated_joints = [(i, name) for i, name in enumerate(joint_names) if name]  # Filter out None names
+-
++        # Limits for the robot qpos slice only (ignore any locked extra joints).
+         large_number = 1e6
+-        complete_lower_limits = np.concatenate(
+-            [-large_number * np.ones(n_floating_base), self.robot_model.jnt_range[[i for i, _ in actuated_joints], 0]]
+-        )
+-        complete_upper_limits = np.concatenate(
+-            [large_number * np.ones(n_floating_base), self.robot_model.jnt_range[[i for i, _ in actuated_joints], 1]]
+-        )
++        complete_lower_limits = -large_number * np.ones(self.robot_nq)
++        complete_upper_limits = large_number * np.ones(self.robot_nq)
++        for joint_id in range(self.robot_model.njnt):
++            qadr = int(self.robot_model.jnt_qposadr[joint_id])
++            if qadr >= self.robot_nq:
++                continue
++            joint_type = self.robot_model.jnt_type[joint_id]
++            if (
++                joint_type in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
++                and self.robot_model.jnt_limited[joint_id]
++            ):
++                complete_lower_limits[qadr] = float(self.robot_model.jnt_range[joint_id, 0])
++                complete_upper_limits[qadr] = float(self.robot_model.jnt_range[joint_id, 1])
+ 
+         self.q_a_lb = complete_lower_limits[self.q_a_indices]
+         self.q_a_ub = complete_upper_limits[self.q_a_indices]
+@@ -171,6 +247,22 @@ class InteractionMeshRetargeter:
+ 
+         self.w_nominal_tracking_init = w_nominal_tracking_init
+         self.nominal_tracking_tau = nominal_tracking_tau
++        self.initial_iterations = int(initial_iterations)
++        self.iterations_per_frame = int(iterations_per_frame)
++        self.checkpoint_interval = int(checkpoint_interval)
++        self.self_collision_slack_weight = self_collision_slack_weight
++        self.self_collision_slack_tiers = tuple(self_collision_slack_tiers or ())
++        if any(
++            threshold <= 0.0 or weight < 0.0
++            for threshold, weight in self.self_collision_slack_tiers
++        ):
++            raise ValueError(
++                "Self-collision slack tiers require threshold > 0 and weight >= 0"
++            )
++        if self.initial_iterations < 1 or self.iterations_per_frame < 1:
++            raise ValueError("SQP iteration counts must be positive")
++        if self.checkpoint_interval < 0:
++            raise ValueError("checkpoint_interval must be non-negative")
+         self.track_nominal_indices = task_constants.NOMINAL_TRACKING_INDICES
+ 
+     def _init_foot_lock(self, foot_lock: FootLockConfig | None) -> None:
+@@ -206,6 +298,10 @@ class InteractionMeshRetargeter:
+         self._self_collision_tolerance = sc.tolerance
+         self._self_collision_windows: list[tuple[int, int]] | None = sc.windows
+         self._self_collision_geom_pairs: list[tuple[int, int]] = []
++        self._last_collision_candidates: set[tuple[int, int]] = set()
++        self._last_collision_contacts: dict[
++            tuple[int, int], tuple[int, int, float, np.ndarray, np.ndarray]
++        ] = {}
+ 
+         self._sc_last_vis_frame = -1
+ 
+@@ -384,8 +480,10 @@ class InteractionMeshRetargeter:
+             human_joint_motions (np.ndarray): (num_frames, num_joints, 3) array.
+             object_poses (np.ndarray): (num_frames, 7) array of demo object poses (quat, trans).
+             object_poses_augmented (np.ndarray): (num_frames, 7) array of augmented object poses (quat, trans).
+-            object_points_local_demo (np.ndarray): Demo object points in local frame (rest pose).
+-            object_points_local (np.ndarray): Current object points in local frame (rest pose).
++            object_points_local_demo (np.ndarray): Demo object points with shape
++                (N, 3), or frame-varying articulated points with shape (T, N, 3).
++            object_points_local (np.ndarray): Current object points with shape
++                (N, 3), or frame-varying articulated points with shape (T, N, 3).
+             foot_sticking_sequences (list): List of foot sticking sequences for each frame.
+             q_a_init (np.ndarray, optional): Initial robot configuration.
+             q_a_nominal (np.ndarray, optional): Nominal robot configuration.
+@@ -394,13 +492,42 @@ class InteractionMeshRetargeter:
+             tuple: (retargeted_motions, obj_pts_demo_list, obj_pts_list, tetrahedra)
+         """
+         num_frames = human_joint_motions.shape[0]
++        object_points_local_demo = np.asarray(object_points_local_demo)
++        object_points_local = np.asarray(object_points_local)
++        for name, points in (
++            ("object_points_local_demo", object_points_local_demo),
++            ("object_points_local", object_points_local),
++        ):
++            if points.ndim not in (2, 3) or points.shape[-1] != 3:
++                raise ValueError(f"{name} must have shape (N, 3) or (T, N, 3), got {points.shape}")
++            if points.ndim == 3 and points.shape[0] != num_frames:
++                raise ValueError(f"{name} has {points.shape[0]} frames, expected {num_frames}")
++
+         if q_nominal_list is not None:
+-            q_locked_list = q_nominal_list
++            q_nominal_list = np.asarray(q_nominal_list, dtype=np.float64)
++            if q_nominal_list.shape[1] == self.nq:
++                q_locked_list = q_nominal_list.copy()
++            elif q_nominal_list.shape[1] == self.robot_nq:
++                q_locked_list = np.zeros((num_frames, self.nq), dtype=np.float64)
++                q_locked_list[:, : self.robot_nq] = q_nominal_list
++            else:
++                raise ValueError(
++                    f"q_nominal_list has width {q_nominal_list.shape[1]}, "
++                    f"expected {self.robot_nq} or {self.nq}"
++                )
+         else:
+-            q_locked_list = np.zeros((num_frames, self.nq))
++            q_locked_list = np.zeros((num_frames, self.nq), dtype=np.float64)
+             q_locked_list[0, self.q_a_indices] = q_a_init
+ 
+-        q_locked_list[:, -7:] = object_poses_augmented
++        if self.has_locked_extra:
++            if self.locked_extra_qpos.shape[0] != num_frames:
++                raise ValueError(
++                    f"locked_extra_qpos has {self.locked_extra_qpos.shape[0]} frames, "
++                    f"expected {num_frames}"
++                )
++            q_locked_list[:, self.robot_nq :] = self.locked_extra_qpos
++        elif self.has_dynamic_object:
++            q_locked_list[:, -7:] = object_poses_augmented
+         q = np.copy(q_locked_list[0])
+         retargeted_motions = [q]
+ 
+@@ -412,6 +539,11 @@ class InteractionMeshRetargeter:
+ 
+         with tqdm(range(num_frames)) as pbar:
+             for i in pbar:
++                object_points_demo_i = (
++                    object_points_local_demo[i] if object_points_local_demo.ndim == 3 else object_points_local_demo
++                )
++                object_points_i = object_points_local[i] if object_points_local.ndim == 3 else object_points_local
++
+                 # Get object poses and transform points
+                 object_quat_demo = object_poses[i, 3:]
+                 object_trans_demo = object_poses[i, :3]
+@@ -427,7 +559,7 @@ class InteractionMeshRetargeter:
+                     )
+ 
+                 source_vertices, source_tetrahedra = create_interaction_mesh(
+-                    np.vstack([human_mapped_joints_in_object, object_points_local_demo])
++                    np.vstack([human_mapped_joints_in_object, object_points_demo_i])
+                 )
+                 tetrahedra.append(source_tetrahedra)
+ 
+@@ -436,9 +568,9 @@ class InteractionMeshRetargeter:
+                     object_quat = object_poses_augmented[i, 3:]
+                     object_trans = object_poses_augmented[i, :3]
+                     obj_pts_demo = transform_points_local_to_world(
+-                        object_quat_demo, object_trans_demo, object_points_local_demo
++                        object_quat_demo, object_trans_demo, object_points_demo_i
+                     )
+-                    obj_pts = transform_points_local_to_world(object_quat, object_trans, object_points_local)
++                    obj_pts = transform_points_local_to_world(object_quat, object_trans, object_points_i)
+ 
+                     obj_pts_demo_list.append(obj_pts_demo)
+                     obj_pts_list.append(obj_pts)
+@@ -466,12 +598,12 @@ class InteractionMeshRetargeter:
+                     q_t_last=retargeted_motions[-1],
+                     target_laplacian=target_laplacian,
+                     adj_list=adj_list,
+-                    obj_pts_local=object_points_local,
++                    obj_pts_local=object_points_i,
+                     foot_sticking=foot_sticking_sequences[i],
+                     w_nominal_tracking=w_nominal_tracking,
+                     q_a_nominal=(q_nominal_list[i, self.q_a_indices] if q_nominal_list is not None else None),
+                     init_t=i == 0,
+-                    n_iter=50 if i == 0 else 10,
++                    n_iter=self.initial_iterations if i == 0 else self.iterations_per_frame,
+                     frame_idx=i,
+                 )
+                 if self.debug:
+@@ -483,6 +615,19 @@ class InteractionMeshRetargeter:
+                     )
+ 
+                 retargeted_motions.append(q)
++                if (
++                    self.checkpoint_interval > 0
++                    and dest_res_path is not None
++                    and (i + 1) % self.checkpoint_interval == 0
++                ):
++                    partial_path = f"{dest_res_path}.partial.npz"
++                    np.savez_compressed(
++                        partial_path,
++                        qpos=np.asarray(retargeted_motions)[1:, : self.robot_nq],
++                        human_joints=human_joint_motions[: i + 1],
++                        fps=30,
++                        cost=cost,
++                    )
+                 if self.visualize and self.debug:
+                     self.draw_q(q)
+ 
+@@ -506,10 +651,12 @@ class InteractionMeshRetargeter:
+                 handle.remove()
+             robot_kpts_handle_list.clear()
+ 
+-        # Save results
++        # Save robot qpos only; locked extras are stored by the caller.
++        retargeted_full = np.asarray(retargeted_motions)[1:]
++        retargeted_robot = retargeted_full[:, : self.robot_nq]
+         np.savez(
+             dest_res_path,
+-            qpos=np.array(retargeted_motions)[1:],
++            qpos=retargeted_robot,
+             human_joints=human_joint_motions,
+             fps=30,
+             cost=cost,
+@@ -523,7 +670,7 @@ class InteractionMeshRetargeter:
+                 server=self.server,
+                 viser_robot=self.viser_robot,
+                 robot_base_frame=self.robot_base,
+-                motion_sequence=np.asarray(retargeted_motions)[1:],
++                motion_sequence=retargeted_robot,
+                 robot_dof=robot_dof,
+                 viser_object=self.viser_object,
+                 object_base_frame=getattr(self, "object_base", None) if self.viser_object else None,
+@@ -544,7 +691,7 @@ class InteractionMeshRetargeter:
+                         self.viser_object.show_visual = show_meshes_cb.value
+ 
+         return (
+-            np.array(retargeted_motions)[1:],
++            retargeted_robot,
+             obj_pts_demo_list,
+             obj_pts_list,
+             tetrahedra,
+@@ -612,7 +759,14 @@ class InteractionMeshRetargeter:
+         lap0_vec = lap0.reshape(-1)  # (3V,)
+         target_lap_vec = target_laplacian.reshape(-1)  # (3V,)
+ 
+-        w_v = (self.laplacian_weights * np.ones(V)).astype(float)  # (V,)
++        if self.laplacian_joint_weights is None:
++            w_v = (self.laplacian_weights * np.ones(V)).astype(float)
++        else:
++            w_v = np.zeros(V, dtype=float)
++            for vertex_index, key in enumerate(robot_link_keys):
++                w_v[vertex_index] = (
++                    self.laplacian_weights * self.laplacian_joint_weights.get(key, 0.0)
++                )
+         sqrt_w3 = np.sqrt(np.repeat(w_v, 3))
+ 
+         # Decision variables
+@@ -621,6 +775,36 @@ class InteractionMeshRetargeter:
+ 
+         # Constraints list
+         constraints = []
++        joint_equality_constraints = []
++
++        if self.activate_joint_equalities:
++            # MuJoCo exposes both scalar joint equalities and geometric connect/
++            # weld equalities through efc_pos and efc_J.  Using those rows keeps
++            # closed-loop mechanisms closed,
++            # while retaining the old scalar-joint behavior.
++            self.robot_data.qpos[:] = q
++            mujoco.mj_forward(self.robot_model, self.robot_data)
++            equality_rows = (
++                self.robot_data.efc_type
++                == mujoco.mjtConstraint.mjCNSTR_EQUALITY
++            )
++            if np.any(equality_rows):
++                efc_jacobian = np.asarray(
++                    self.robot_data.efc_J, dtype=np.float64
++                ).reshape(self.robot_data.nefc, self.robot_model.nv)
++                qdot_to_qvel = self._build_transform_qdot_to_qvel_fast()
++                equality_jacobian_qpos = (
++                    efc_jacobian[equality_rows] @ qdot_to_qvel
++                )[:, self.q_a_indices]
++                equality_residual = np.asarray(
++                    self.robot_data.efc_pos[equality_rows], dtype=np.float64
++                )
++                joint_equality_constraints += [
++                    cp.Constant(equality_jacobian_qpos) @ dqa
++                    + equality_residual
++                    == 0
++                ]
++            constraints += joint_equality_constraints
+ 
+         # Linear equality
+         constraints += [cp.Constant(J_L[:, self.q_a_indices]) @ dqa - lap_var == -lap0_vec]
+@@ -646,8 +830,15 @@ class InteractionMeshRetargeter:
+                     raise ValueError("foot_sticking must include one left* and one right* key")
+ 
+                 for key, J_WF in J_WF_dict.items():
+-                    apply_left = ("left" in key) and foot_sticking[left_key]
+-                    apply_right = ("right" in key) and foot_sticking[right_key]
++                    key_lower = key.lower()
++                    apply_left = (
++                        ("left" in key_lower or key_lower.startswith("l_"))
++                        and foot_sticking[left_key]
++                    )
++                    apply_right = (
++                        ("right" in key_lower or key_lower.startswith("r_"))
++                        and foot_sticking[right_key]
++                    )
+                     if apply_left or apply_right:
+                         p_lb = p_WF_t_last_dict[key] - p_WF_dict[key] - self.foot_sticking_tolerance
+                         p_ub = p_lb + 2 * self.foot_sticking_tolerance  # symmetric window
+@@ -658,12 +849,27 @@ class InteractionMeshRetargeter:
+                             Jxy @ dqa <= p_ub[:2],
+                         ]
+ 
+-            # Foot lock windows: pin Z to floor within configured frame ranges
++            # Foot lock windows: pin Z to floor within configured frame ranges.
++            # Only the lowest sole proxy per foot is pinned so a tight z_floor
++            # stays feasible when the four spheres have ~1cm vertical spread.
+             if apply_foot_lock:
++                locked_candidates: dict[str, list[tuple[str, np.ndarray, float]]] = {
++                    "left": [],
++                    "right": [],
++                }
+                 for key, J_WF in J_WF_dict.items():
+                     if not self._is_foot_locked_in_window(key, frame_idx):
+                         continue
++                    key_l = key.lower()
++                    side = "left" if "left" in key_l else "right" if "right" in key_l else None
++                    if side is None:
++                        continue
++                    locked_candidates[side].append((key, J_WF, float(p_WF_dict[key][2])))
+ 
++                for side, cands in locked_candidates.items():
++                    if not cands:
++                        continue
++                    key, J_WF, _z = min(cands, key=lambda item: item[2])
+                     z_anchor = self.foot_lock.z_floor
+                     z_delta = z_anchor - p_WF_dict[key][2]
+                     Jz = J_WF[2, self.q_a_indices]
+@@ -682,12 +888,20 @@ class InteractionMeshRetargeter:
+ 
+         # Self-collision constraints
+         Js_sc, phis_sc = self._compute_self_collision_constraints(frame_idx)
++        self_collision_constraints = []
++        self_collision_slacks = []
+         for key, phi in phis_sc.items():
+             Ja_n_full = Js_sc[key]
+             Ja_n = Ja_n_full[self.q_a_indices]
+             # Enforce: new_distance >= tolerance  =>  phi + J @ dqa >= tol
+             rhs = self._self_collision_tolerance - phi
+-            constraints += [Ja_n @ dqa >= rhs]
++            if self.self_collision_slack_weight is None:
++                self_collision_constraints += [Ja_n @ dqa >= rhs]
++            else:
++                slack = cp.Variable(nonneg=True)
++                self_collision_slacks.append(slack)
++                self_collision_constraints += [Ja_n @ dqa + slack >= rhs]
++        constraints += self_collision_constraints
+ 
+         # Joint limits constraints (actuated)
+         if self.activate_joint_limits:
+@@ -701,8 +915,23 @@ class InteractionMeshRetargeter:
+ 
+         # Objective
+         obj_terms = []
++        obj_term_names = []
++
++        if self_collision_slacks:
++            slack_vector = cp.hstack(self_collision_slacks)
++            obj_terms.append(
++                float(self.self_collision_slack_weight)
++                * cp.sum_squares(slack_vector)
++            )
++            obj_term_names.append("self_collision_slack")
++            for threshold, weight in self.self_collision_slack_tiers:
++                excess = cp.Variable(len(self_collision_slacks), nonneg=True)
++                constraints += [excess >= slack_vector - float(threshold)]
++                obj_terms.append(float(weight) * cp.sum_squares(excess))
++                obj_term_names.append(f"self_collision_tier_{threshold:g}")
+ 
+         obj_terms.append(cp.sum_squares(cp.multiply(sqrt_w3, lap_var - target_lap_vec)))
++        obj_term_names.append("laplacian_tracking")
+ 
+         # nominal tracking for selected indices
+         if (w_nominal_tracking > 0) and (q_a_nominal is not None):
+@@ -710,15 +939,18 @@ class InteractionMeshRetargeter:
+             if idx.size > 0:
+                 z = dqa[idx] - (q_a_nominal[idx] - q_a_n_last[idx])
+                 obj_terms.append(w_nominal_tracking * cp.sum_squares(z))
++                obj_term_names.append("nominal_tracking")
+ 
+         # Q_diag cost
+         Qd = np.asarray(self.Q_diag, dtype=float).reshape(-1)
+         obj_terms.append(cp.sum_squares(cp.multiply(np.sqrt(Qd), dqa + q_a_n_last)))
++        obj_term_names.append("q_diag")
+ 
+         # Smoothness cost
+         dqa_smooth = q_t_last[self.q_a_indices] - q_a_n_last
+         if np.isscalar(self.smooth_weight):
+             obj_terms.append(self.smooth_weight * cp.sum_squares(dqa - dqa_smooth))
++            obj_term_names.append("smoothness")
+         else:
+             Wsmooth = np.asarray(self.smooth_weight, dtype=float)
+             if Wsmooth.ndim == 1:
+@@ -726,27 +958,177 @@ class InteractionMeshRetargeter:
+             else:
+                 # if a full matrix was supplied, fall back to quad_form
+                 obj_terms.append(cp.quad_form(dqa - dqa_smooth, Wsmooth))
++            obj_term_names.append("smoothness")
+ 
+         problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints)
++        active_constraints = constraints
++        recovery_stage = "primary"
+ 
+         # -------- Solve with Clarabel --------
+         solver_kwargs = {"verbose": verbose}
+-        problem.solve(solver=cp.CLARABEL, **solver_kwargs)
+-        if (problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE)) and init_t:
+-            constraints = [c for c in constraints if not isinstance(c, cp.constraints.second_order.SOC)]
+-            problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints)
+-            problem.solve(solver=cp.CLARABEL, **solver_kwargs)
++        def solve_convex_subproblem(problem_to_solve):
++            try:
++                problem_to_solve.solve(solver=cp.CLARABEL, **solver_kwargs)
++            except cp.error.SolverError:
++                # Clarabel can fail numerically on an otherwise feasible SOC
++                # subproblem. Preserve the exact objective and constraints and
++                # retry with SCS rather than aborting the whole motion.
++                problem_to_solve.solve(
++                    solver=cp.SCS,
++                    verbose=verbose,
++                    eps=1e-5,
++                    max_iters=10000,
++                )
+ 
++        solve_convex_subproblem(problem)
+         if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+-            raise RuntimeError(f"CVXPY solve failed: {problem.status}")
++            # Recovery (any frame): drop trust-region, then non-ground contacts.
++            constraints_no_soc = [
++                c for c in constraints if not isinstance(c, cp.constraints.second_order.SOC)
++            ]
++            problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints_no_soc)
++            active_constraints = constraints_no_soc
++            recovery_stage = "without_trust_region"
++            solve_convex_subproblem(problem)
++            if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
++                Js_init, phis_init = self._update_jacobians_and_phis_from_q(q)
++                constraints_relaxed = [
++                    cp.Constant(J_L[:, self.q_a_indices]) @ dqa - lap_var == -lap0_vec
++                ]
++                constraints_relaxed += joint_equality_constraints
++                constraints_relaxed += self_collision_constraints
++                if apply_foot_sticking or apply_foot_lock:
++                    J_WF_dict, p_WF_dict, _ = self._calc_manipulator_jacobians(
++                        q, links=self.foot_links, obj_frame=False
++                    )
++                    if apply_foot_sticking:
++                        _, p_WF_t_last_dict, _ = self._calc_manipulator_jacobians(
++                            q_t_last, links=self.foot_links, obj_frame=False
++                        )
++                        left_key = right_key = None
++                        for key in foot_sticking:
++                            if key.lower().startswith("l"):
++                                left_key = key
++                            elif key.lower().startswith("r"):
++                                right_key = key
++                        for key, J_WF in J_WF_dict.items():
++                            key_lower = key.lower()
++                            apply_left = (
++                                ("left" in key_lower or key_lower.startswith("l_"))
++                                and foot_sticking[left_key]
++                            )
++                            apply_right = (
++                                ("right" in key_lower or key_lower.startswith("r_"))
++                                and foot_sticking[right_key]
++                            )
++                            if apply_left or apply_right:
++                                p_lb = (
++                                    p_WF_t_last_dict[key]
++                                    - p_WF_dict[key]
++                                    - self.foot_sticking_tolerance
++                                )
++                                p_ub = p_lb + 2 * self.foot_sticking_tolerance
++                                Jxy = J_WF[:2, self.q_a_indices]
++                                constraints_relaxed += [
++                                    Jxy @ dqa >= p_lb[:2],
++                                    Jxy @ dqa <= p_ub[:2],
++                                ]
++                    if apply_foot_lock:
++                        locked_candidates: dict[str, list[tuple[str, np.ndarray, float]]] = {
++                            "left": [],
++                            "right": [],
++                        }
++                        for key, J_WF in J_WF_dict.items():
++                            if not self._is_foot_locked_in_window(key, frame_idx):
++                                continue
++                            key_l = key.lower()
++                            side = (
++                                "left"
++                                if "left" in key_l
++                                else "right"
++                                if "right" in key_l
++                                else None
++                            )
++                            if side is None:
++                                continue
++                            locked_candidates[side].append(
++                                (key, J_WF, float(p_WF_dict[key][2]))
++                            )
++                        for cands in locked_candidates.values():
++                            if not cands:
++                                continue
++                            key, J_WF, _z = min(cands, key=lambda item: item[2])
++                            z_delta = self.foot_lock.z_floor - p_WF_dict[key][2]
++                            Jz = J_WF[2, self.q_a_indices]
++                            constraints_relaxed += [
++                                Jz @ dqa >= z_delta - self.foot_lock.tolerance,
++                                Jz @ dqa <= z_delta + self.foot_lock.tolerance,
++                            ]
++                for key, phi in phis_init.items():
++                    name_a = self._geom_names[key[0]].lower()
++                    name_b = self._geom_names[key[1]].lower()
++                    if not (
++                        "ground" in name_a
++                        or "ground" in name_b
++                        or "floor" in name_a
++                        or "floor" in name_b
++                    ):
++                        continue
++                    Ja_n = Js_init[key][self.q_a_indices]
++                    constraints_relaxed += [Ja_n @ dqa >= -phi - self.penetration_tolerance]
++                if self.activate_joint_limits:
++                    constraints_relaxed += [
++                        dqa >= (self.q_a_lb - q_a_n_last),
++                        dqa <= (self.q_a_ub - q_a_n_last),
++                    ]
++                problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints_relaxed)
++                active_constraints = constraints_relaxed
++                recovery_stage = "ground_only_contacts"
++                solve_convex_subproblem(problem)
++
++        if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
++            if init_t:
++                raise RuntimeError(f"CVXPY solve failed: {problem.status}")
++            # Mid-clip: hold the current q rather than aborting the whole run.
++            print(
++                f"[sqp] frame {frame_idx}: {problem.status} after recovery; holding q"
++            )
++            return np.copy(q), float("inf")
+ 
+         dqa_star = dqa.value
+         cost = problem.value
+ 
++        if getattr(self, "capture_sqp_diagnostics", False):
++            term_values = {
++                name: float(np.asarray(term.value).item())
++                for name, term in zip(obj_term_names, obj_terms)
++                if term.value is not None
++            }
++            violations = []
++            for constraint in active_constraints:
++                try:
++                    violation = np.asarray(constraint.violation(), dtype=np.float64)
++                except Exception:
++                    continue
++                if violation.size:
++                    violations.append(float(np.max(np.abs(violation))))
++            self.last_sqp_diagnostics = {
++                "status": str(problem.status),
++                "recovery_stage": recovery_stage,
++                "objective": float(cost),
++                "objective_terms": term_values,
++                "max_linearized_constraint_violation": max(violations, default=0.0),
++                "dqa": np.asarray(dqa_star, dtype=np.float64).copy(),
++                "q_before": np.asarray(q, dtype=np.float64).copy(),
++            }
++
+         q_star = np.copy(q)
+         q_star[self.q_a_indices] = dqa_star + q_a_n_last
+         q_star[3:7] /= np.linalg.norm(q_star[3:7]) + 1e-12
+ 
++        if getattr(self, "capture_sqp_diagnostics", False):
++            self.last_sqp_diagnostics["q_after"] = q_star.copy()
++
+         return q_star, cost
+ 
+     def _is_foot_locked_in_window(self, foot_link_key: str, frame_idx: int) -> bool:
+@@ -781,10 +1163,7 @@ class InteractionMeshRetargeter:
+                 return {}, {}
+ 
+         m, d = self.robot_model, self.robot_data
+-        threshold = float(self.collision_detection_threshold)
+-
+         Js, phis = {}, {}
+-        fromto = np.zeros(6, dtype=float)
+ 
+         if not hasattr(self, "_geom_names"):
+             raise RuntimeError(
+@@ -796,20 +1175,20 @@ class InteractionMeshRetargeter:
+             self._sc_last_vis_frame = frame_idx
+ 
+         for geom_a, geom_b in self._self_collision_geom_pairs:
+-            fromto[:] = 0.0
+-            dist = mujoco.mj_geomDistance(m, d, geom_a, geom_b, threshold, fromto)
+-            if dist <= threshold:
+-                J_rel = self._compute_jacobian_for_contact_relative(
+-                    m.geom(geom_a),
+-                    m.geom(geom_b),
+-                    self._geom_names[geom_a],
+-                    self._geom_names[geom_b],
+-                    fromto,
+-                    dist,
+-                )
+-                key = ("self", geom_a, geom_b)
+-                Js[key] = J_rel
+-                phis[key] = float(dist)
++            normalized_pair = (min(geom_a, geom_b), max(geom_a, geom_b))
++            contact = self._last_collision_contacts.get(normalized_pair)
++            if contact is None:
++                continue
++            contact_geom_a, contact_geom_b, dist, position, normal = contact
++            jacobian_a = self._calc_contact_jacobian_from_point(
++                int(m.geom_bodyid[contact_geom_a]), position, input_world=True
++            )
++            jacobian_b = self._calc_contact_jacobian_from_point(
++                int(m.geom_bodyid[contact_geom_b]), position, input_world=True
++            )
++            key = ("self", geom_a, geom_b)
++            Js[key] = normal @ (jacobian_b - jacobian_a)
++            phis[key] = dist
+ 
+         if _first_iter and self.visualize:
+             self._draw_self_collision_geoms()
+@@ -1069,12 +1448,23 @@ class InteractionMeshRetargeter:
+ 
+         # Collect unique candidate pairs that involve at least one masked geom
+         candidates = set()
++        contacts = {}
+         for k in range(d.ncon):
+             c = d.contact[k]
+             g1, g2 = int(c.geom1), int(c.geom2)
+             if g1 < 0 or g2 < 0:
+                 continue
+-            candidates.add((min(g1, g2), max(g1, g2)))
++            pair = (min(g1, g2), max(g1, g2))
++            candidates.add(pair)
++            if pair not in contacts or float(c.dist) < contacts[pair][2]:
++                contacts[pair] = (
++                    g1,
++                    g2,
++                    float(c.dist),
++                    np.asarray(c.pos, dtype=np.float64).copy(),
++                    np.asarray(c.frame[:3], dtype=np.float64).copy(),
++                )
++        self._last_collision_contacts = contacts
+ 
+         # Restore margins to keep physics untouched
+         m.geom_margin[:] = self._saved_margins
+@@ -1091,6 +1481,7 @@ class InteractionMeshRetargeter:
+ 
+         # 1) Fast prefilter via mj_collision with temporary margins
+         candidates = self._prefilter_pairs_with_mj_collision(threshold)
++        self._last_collision_candidates = candidates
+ 
+         Js, phis = {}, {}
+         fromto = np.zeros(6, dtype=float)
+@@ -1098,21 +1489,42 @@ class InteractionMeshRetargeter:
+         # 2) Precise distance only on candidates (early-exit at threshold)
+         contype, conaff = m.geom_contype, m.geom_conaffinity
+ 
++        def _is_env_partner(name: str) -> bool:
++            name_l = name.lower()
++            if "ground" in name_l or "floor" in name_l:
++                return True
++            if self.object_name != "ground" and self.object_name in name:
++                return True
++            return any(token in name for token in self._collision_partner_substrings)
++
++        def _is_excluded_robot_geom(name: str) -> bool:
++            return any(token in name for token in self._collision_exclude_substrings)
++
+         def masks_ok(g1, g2):
+             if contype[g1] == 0 and conaff[g1] == 0:
+                 return False
+             if contype[g2] == 0 and conaff[g2] == 0:
+                 return False
+-            if self.object_name in self._geom_names[g1] and "ground" in self._geom_names[g2]:
++
++            name1 = self._geom_names[g1]
++            name2 = self._geom_names[g2]
++            partner1 = _is_env_partner(name1)
++            partner2 = _is_env_partner(name2)
++
++            # Keep only robot↔partner pairs (ground / named object).
++            if partner1 == partner2:
++                return False
++
++            robot_name = name2 if partner1 else name1
++            partner_name = name1 if partner1 else name2
++            if _is_excluded_robot_geom(robot_name):
+                 return False
+-            if "ground" in self._geom_names[g1] and self.object_name in self._geom_names[g2]:
++
++            partner_l = partner_name.lower()
++            is_ground = ("ground" in partner_l) or ("floor" in partner_l)
++            if (not is_ground) and (not self.activate_obj_non_penetration):
+                 return False
+-            return (
+-                self.object_name in self._geom_names[g1]
+-                or self.object_name in self._geom_names[g2]
+-                or "ground" in self._geom_names[g1]
+-                or "ground" in self._geom_names[g2]
+-            )
++            return True
+ 
+         for g1, g2 in candidates:
+             # Optional: keep your own filters here (e.g., skip object-ground, only keep interaction with object/ground)

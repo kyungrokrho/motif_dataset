@@ -1,0 +1,246 @@
+diff --git a/general_motion_retargeting/motion_retarget.py b/general_motion_retargeting/motion_retarget.py
+index b68bfdc..20c5b14 100644
+--- a/general_motion_retargeting/motion_retarget.py
++++ b/general_motion_retargeting/motion_retarget.py
+@@ -19,6 +19,10 @@ class GeneralMotionRetargeting:
+         damping: float=5e-1, # change from 1e-1 to 1e-2.
+         verbose: bool=True,
+         use_velocity_limit: bool=False,
++        temporal_smoothness_cost: float=0.0,
++        foot_floor_cost: float=0.0,
++        foot_sticking_cost: float=0.0,
++        foot_floor_height: float=0.0,
+     ) -> None:
+ 
+         # load the robot model
+@@ -84,6 +88,25 @@ class GeneralMotionRetargeting:
+ 
+         self.solver = solver
+         self.damping = damping
++        if temporal_smoothness_cost < 0:
++            raise ValueError("temporal_smoothness_cost must be non-negative")
++        self.temporal_smoothness_cost = float(temporal_smoothness_cost)
++        self.temporal_posture_task = None
++        if foot_floor_cost < 0 or foot_sticking_cost < 0:
++            raise ValueError("foot task costs must be non-negative")
++        self.foot_floor_cost = float(foot_floor_cost)
++        self.foot_sticking_cost = float(foot_sticking_cost)
++        self.foot_floor_height = float(foot_floor_height)
++        self.foot_floor_tasks = {}
++        self.foot_sticking_tasks = {}
++        self.foot_sticking_anchors = {"left": None, "right": None}
++        # Four collision-sphere centers in each ankle-roll body.  Their 5 mm
++        # radius is accounted for when targeting the ground plane.
++        self.foot_sole_points = np.array([
++            [-0.05, 0.025, -0.03], [-0.05, -0.025, -0.03],
++            [0.12, 0.03, -0.03], [0.12, -0.03, -0.03],
++        ])
++        self.foot_sole_radius = 0.005
+ 
+         self.human_body_to_task1 = {}
+         self.human_body_to_task2 = {}
+@@ -106,6 +129,35 @@ class GeneralMotionRetargeting:
+ 
+     def setup_retarget_configuration(self):
+         self.configuration = mink.Configuration(self.model)
++
++        # A low-cost posture task targeted to the configuration at the start of
++        # each input frame.  Unlike warm-starting alone, this makes temporal
++        # continuity part of the IK objective.  Mink's PostureTask deliberately
++        # excludes floating-base coordinates, matching the actuated-joint
++        # smoothness term used by InteractionMesh.
++        if self.temporal_smoothness_cost > 0.0:
++            self.temporal_posture_task = mink.PostureTask(
++                self.model,
++                cost=self.temporal_smoothness_cost,
++            )
++        for side in ("left", "right"):
++            frame_name = f"{side}_ankle_roll_link"
++            if self.foot_floor_cost > 0.0:
++                self.foot_floor_tasks[side] = mink.FrameTask(
++                    frame_name=frame_name,
++                    frame_type="body",
++                    position_cost=np.array([0.0, 0.0, self.foot_floor_cost]),
++                    orientation_cost=0.0,
++                    lm_damping=1.0,
++                )
++            if self.foot_sticking_cost > 0.0:
++                self.foot_sticking_tasks[side] = mink.FrameTask(
++                    frame_name=frame_name,
++                    frame_type="body",
++                    position_cost=np.array([self.foot_sticking_cost, self.foot_sticking_cost, 0.0]),
++                    orientation_cost=0.0,
++                    lm_damping=1.0,
++                )
+     
+         self.tasks1 = []
+         self.tasks2 = []
+@@ -170,66 +222,117 @@ class GeneralMotionRetargeting:
+                 task.set_target(mink.SE3.from_rotation_and_translation(mink.SO3(rot), pos))
+             
+             
+-    def retarget(self, human_data, offset_to_ground=False):
++    def _update_foot_tasks(self, foot_floor, foot_sticking):
++        """Set per-frame sole-floor and persistent XY stance targets."""
++        active = []
++        mj.mj_forward(self.model, self.configuration.data)
++        for index, side in enumerate(("left", "right")):
++            body_id = self.robot_body_names[f"{side}_ankle_roll_link"]
++            position = self.configuration.data.xpos[body_id].copy()
++            rotation = self.configuration.data.xmat[body_id].reshape(3, 3).copy()
++            orientation = mink.SO3.from_matrix(rotation)
++            if side in self.foot_floor_tasks and bool(foot_floor[index]):
++                sole_world = position + self.foot_sole_points @ rotation.T
++                target = position.copy()
++                target[2] += (
++                    self.foot_floor_height + self.foot_sole_radius
++                    - float(np.min(sole_world[:, 2]))
++                )
++                self.foot_floor_tasks[side].set_target(
++                    mink.SE3.from_rotation_and_translation(orientation, target)
++                )
++                active.append(self.foot_floor_tasks[side])
++            if side in self.foot_sticking_tasks and bool(foot_sticking[index]):
++                if self.foot_sticking_anchors[side] is None:
++                    self.foot_sticking_anchors[side] = position[:2].copy()
++                target = position.copy()
++                target[:2] = self.foot_sticking_anchors[side]
++                self.foot_sticking_tasks[side].set_target(
++                    mink.SE3.from_rotation_and_translation(orientation, target)
++                )
++                active.append(self.foot_sticking_tasks[side])
++            else:
++                self.foot_sticking_anchors[side] = None
++        return active
++
++    def retarget(
++        self,
++        human_data,
++        offset_to_ground=False,
++        foot_floor=(False, False),
++        foot_sticking=(False, False),
++    ):
++        if self.temporal_posture_task is not None:
++            self.temporal_posture_task.set_target_from_configuration(self.configuration)
++
+         # Update the task targets
+         self.update_targets(human_data, offset_to_ground)
++        foot_tasks = self._update_foot_tasks(foot_floor, foot_sticking)
+ 
+         if self.use_ik_match_table1:
+             # Solve the IK problem
+-            curr_error = self.error1()
++            curr_error = self.error1(foot_tasks)
+             dt = self.configuration.model.opt.timestep
+             vel1 = mink.solve_ik(
+-                self.configuration, self.tasks1, dt, self.solver, self.damping, self.ik_limits
++                self.configuration,
++                self.tasks1 + foot_tasks + ([self.temporal_posture_task] if self.temporal_posture_task else []),
++                dt, self.solver, self.damping, self.ik_limits
+             )
+             self.configuration.integrate_inplace(vel1, dt)
+-            next_error = self.error1()
++            next_error = self.error1(foot_tasks)
+             num_iter = 0
+             while curr_error - next_error > 0.001 and num_iter < self.max_iter:
+                 curr_error = next_error
+                 dt = self.configuration.model.opt.timestep
+                 vel1 = mink.solve_ik(
+-                    self.configuration, self.tasks1, dt, self.solver, self.damping, self.ik_limits
++                    self.configuration,
++                    self.tasks1 + foot_tasks + ([self.temporal_posture_task] if self.temporal_posture_task else []),
++                    dt, self.solver, self.damping, self.ik_limits
+                 )
+                 self.configuration.integrate_inplace(vel1, dt)
+-                next_error = self.error1()
++                next_error = self.error1(foot_tasks)
+                 num_iter += 1
+ 
+         if self.use_ik_match_table2:
+-            curr_error = self.error2()
++            curr_error = self.error2(foot_tasks)
+             dt = self.configuration.model.opt.timestep
+             vel2 = mink.solve_ik(
+-                self.configuration, self.tasks2, dt, self.solver, self.damping, self.ik_limits
++                self.configuration,
++                self.tasks2 + foot_tasks + ([self.temporal_posture_task] if self.temporal_posture_task else []),
++                dt, self.solver, self.damping, self.ik_limits
+             )
+             self.configuration.integrate_inplace(vel2, dt)
+-            next_error = self.error2()
++            next_error = self.error2(foot_tasks)
+             num_iter = 0
+             while curr_error - next_error > 0.001 and num_iter < self.max_iter:
+                 curr_error = next_error
+                 # Solve the IK problem with the second task
+                 dt = self.configuration.model.opt.timestep
+                 vel2 = mink.solve_ik(
+-                    self.configuration, self.tasks2, dt, self.solver, self.damping, self.ik_limits
++                    self.configuration,
++                    self.tasks2 + foot_tasks + ([self.temporal_posture_task] if self.temporal_posture_task else []),
++                    dt, self.solver, self.damping, self.ik_limits
+                 )
+                 self.configuration.integrate_inplace(vel2, dt)
+                 
+-                next_error = self.error2()
++                next_error = self.error2(foot_tasks)
+                 num_iter += 1
+                 
+             
+         return self.configuration.data.qpos.copy()
+ 
+ 
+-    def error1(self):
++    def error1(self, extra_tasks=()):
+         return np.linalg.norm(
+             np.concatenate(
+-                [task.compute_error(self.configuration) for task in self.tasks1]
++                [task.compute_error(self.configuration) for task in self.tasks1 + list(extra_tasks)]
+             )
+         )
+     
+-    def error2(self):
++    def error2(self, extra_tasks=()):
+         return np.linalg.norm(
+             np.concatenate(
+-                [task.compute_error(self.configuration) for task in self.tasks2]
++                [task.compute_error(self.configuration) for task in self.tasks2 + list(extra_tasks)]
+             )
+         )
+ 
+diff --git a/general_motion_retargeting/utils/smpl.py b/general_motion_retargeting/utils/smpl.py
+index 582d778..5dfbbb2 100644
+--- a/general_motion_retargeting/utils/smpl.py
++++ b/general_motion_retargeting/utils/smpl.py
+@@ -13,11 +13,13 @@ def load_smpl_file(smpl_file):
+ 
+ def load_smplx_file(smplx_file, smplx_body_model_path):
+     smplx_data = np.load(smplx_file, allow_pickle=True)
++    betas = np.asarray(smplx_data["betas"]).reshape(-1)
+     body_model = smplx.create(
+         smplx_body_model_path,
+         "smplx",
+         gender=str(smplx_data["gender"]),
+         use_pca=False,
++        num_betas=len(betas),
+     )
+     # print(smplx_data["pose_body"].shape)
+     # print(smplx_data["betas"].shape)
+@@ -26,7 +28,7 @@ def load_smplx_file(smplx_file, smplx_body_model_path):
+     
+     num_frames = smplx_data["pose_body"].shape[0]
+     smplx_output = body_model(
+-        betas=torch.tensor(smplx_data["betas"]).float().view(1, -1), # (16,)
++        betas=torch.tensor(betas).float().view(1, -1), # (16,)
+         global_orient=torch.tensor(smplx_data["root_orient"]).float(), # (N, 3)
+         body_pose=torch.tensor(smplx_data["pose_body"]).float(), # (N, 63)
+         transl=torch.tensor(smplx_data["trans"]).float(), # (N, 3)
+@@ -35,7 +37,7 @@ def load_smplx_file(smplx_file, smplx_body_model_path):
+         jaw_pose=torch.zeros(num_frames, 3).float(),
+         leye_pose=torch.zeros(num_frames, 3).float(),
+         reye_pose=torch.zeros(num_frames, 3).float(),
+-        # expression=torch.zeros(num_frames, 10).float(),
++        expression=torch.zeros(num_frames, body_model.num_expression_coeffs).float(),
+         return_full_pose=True,
+     )
+     
