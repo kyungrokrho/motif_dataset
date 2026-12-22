@@ -1,13 +1,13 @@
 # Robot retargeting
 
-These scripts transfer MOTIF SMPL-X clips to the Unitree G1 with the three
-methods released in `data/MOTIF/retarget/`.
+These scripts transfer MOTIF SMPL-X clips to the Unitree G1. The dataset
+distributes the retargeted motion libraries in `data/MOTIF/retarget/`.
 
-| Release folder | Body solver | Fingers | `qpos` values |
+| Release folder | Body retargeting method | Finger retargeting | `qpos` values |
 | --- | --- | --- | --- |
 | `gmr` | [GMR](https://github.com/YanjieZe/GMR) with its default costs | [Dex Retargeting](https://github.com/dexsuite/dex-retargeting) to Inspire RH56 hands | 60 |
 | `omniretarget` | Interaction mesh ([OmniRetarget](https://omniretarget.github.io/)) as implemented in [Holosoma](https://github.com/amazon-far/holosoma) | Dex Retargeting to Inspire RH56 hands | 60 |
-| `ours` | T-pose continuation: GMR on repaired SMPL-X with a short T-pose lead-in and a posture cost, then a clip-level floor offset | none | 36 |
+| `ours` | [T-pose continuation](#t-pose-continuation) with GMR, a temporal posture cost, and clip-level floor alignment | — | 36 |
 
 ## Setup
 
@@ -60,9 +60,8 @@ run with `--num-shards N --shard-index i` and start one process per shard.
 The interaction-mesh solver is the slowest of the three and took a few
 minutes per 100 frames on one CPU core.
 
-The released `ours` clips were solved from the repaired SMPL-X clips of
-[BVH to SMPL-X](../bvh_to_smplx/README.md#rotation-repair). The other two methods read
-the unrepaired clips.
+To generate the `outputs/smplx_repaired` input used in the T-pose
+continuation example, follow the [rotation repair workflow](../bvh_to_smplx/README.md#rotation-repair).
 
 ## Methods step by step
 
@@ -98,7 +97,9 @@ flat floor. The defaults are the release settings: an SQP budget of 30
 iterations at frame zero and 5 at later frames, self-collision constraints
 with slack weight 1e5, and a leg IK seed for frame zero.
 
-### `ours`
+### T-pose continuation
+
+Use `--method ours` to select this method in `run_dataset.py`.
 
 ```sh
 python tpose_continuation.py --input ../../outputs/smplx_repaired/00001.npz --output out/ours_body/00001.npz
@@ -108,9 +109,9 @@ python ground_clips.py out/ours_body out/ours
 `tpose_continuation.py` prepends ten frames that move from the T-pose to the
 first captured pose (`prepend_tpose.py`), solves the extended clip with GMR and
 a posture cost of 3 toward the previous solved pose, and drops the ten lead-in
-frames. `ground_clips.py` then raises each clip by one constant height so that
-its lowest sole point over the whole clip is on the floor. Joint angles are
-not changed. The grounded clips are in `out/ours/motions/`.
+frames. For clips with sole geometry below the floor, `ground_clips.py`
+applies a constant vertical root offset to place the lowest sole point at
+floor level. The grounded clips are in `out/ours/motions/`.
 
 The paper's ablations use the same script with other options.
 

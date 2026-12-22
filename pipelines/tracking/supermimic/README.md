@@ -89,9 +89,6 @@ evaluated on its own 7,620 training references.
 | OmniRetarget | 98.40% | 0.899 |
 | T-pose continuation | 94.69% | 0.804 |
 
-The GMR and OmniRetarget libraries are the body joints of the released `gmr`
-and `omniretarget` clips. The T-pose continuation library is the solver output
-on repaired SMPL-X with the ten-frame lead-in and without the posture cost and
-the floor offset of the released `ours` clips
-(`tpose_continuation.py --temporal-smoothness-cost 0` in
-[robot retargeting](../../retarget/README.md#ours)).
+For the T-pose continuation experiment, export the solver output from
+`tpose_continuation.py --temporal-smoothness-cost 0` directly to the tracker.
+See the [T-pose continuation workflow](../../retarget/README.md#t-pose-continuation).

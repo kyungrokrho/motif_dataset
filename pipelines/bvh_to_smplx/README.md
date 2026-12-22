@@ -63,10 +63,10 @@ uv run python merge_repaired.py --smplx-dir ../../outputs/smplx \
   --output ../../outputs/smplx_repaired
 ```
 
-The release ran steps 1 to 3 on the body joints in eight batches of at most
-1,000 clips (00001-01000, 01001-02000, ..., 07001-07620), so each prior holds
-the clips of one batch. Step 4 then took all eight `--repaired` folders. The
-repair changed 639 clips.
+For a full-dataset run, repeat steps 1 to 3 on the body joints in batches of
+up to 1,000 clips (00001–01000, 01001–02000, …, 07001–07620). Each batch
+provides its own rotation samples for scoring. In step 4, repeat `--repaired`
+once per batch output directory.
 
 | Step | Rule |
 | --- | --- |

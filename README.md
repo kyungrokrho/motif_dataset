@@ -8,7 +8,10 @@ object and scene interactions, acting, and everyday activities. Each of the
 plain versions.
 
 This repository accompanies **MOTIF: A Language-Annotated Motion Capture Dataset
-with Integrated Fingers**. [Project website](https://motifdataset.github.io/)
+with Integrated Fingers**.
+
+[Project website](https://motifdataset.github.io/) ·
+[Dataset downloads](https://motifdataset.github.io/snu-aril-motif-download/)
 
 ## Environment setup
 
@@ -56,10 +59,10 @@ captions, and SMPL-X bundles extracted, inspect a captioned motion.
 uv run motif-inspect --data-root data/MOTIF --split test --motion-id 00021
 ```
 
-## Paper code
+## Research workflows
 
-1. [BVH to SMPL-X](pipelines/bvh_to_smplx/). Convert captured skeleton motion to SMPL-X.
-2. [Robot retargeting](pipelines/retarget/). Transfer SMPL-X motion to the Unitree G1.
+1. [BVH to SMPL-X](pipelines/bvh_to_smplx/). Convert captured motion to SMPL-X and process joint rotation discontinuities.
+2. [Robot retargeting](pipelines/retarget/). Transfer SMPL-X motions to the Unitree G1 with GMR, OmniRetarget, or T-pose continuation.
 3. [Caption generation](docs/captioning.md). Generate short, detailed, and plain captions from motion renders.
 4. [Text-to-motion training](docs/text_to_motion.md). Prepare training features, train the models, and generate motion from text.
-5. [Motion tracker training](pipelines/tracking/). Train a humanoid policy to follow reference motions.
+5. [Motion tracker training](pipelines/tracking/). Train and evaluate Unitree G1 motion tracking policies.
