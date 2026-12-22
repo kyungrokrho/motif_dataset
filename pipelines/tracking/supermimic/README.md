@@ -11,6 +11,9 @@ provides the policy for the 29-DoF Unitree G1 after 50,000 training iterations.
 Training used only the 7,620 MOTIF clips retargeted with T-pose continuation.
 The checkpoint contains the policy weights and inference settings.
 
+[Simulation playback](#play-a-reference-motion-in-simulation) ·
+[Batch evaluation](#evaluate) · [VR teleoperation](#vr-teleoperation)
+
 | BONES-SEED evaluation backend | Completed rollouts | Completion |
 | --- | ---: | ---: |
 | Isaac Lab (Newton/MuJoCo-Warp) | 4,910 / 5,000 | 98.20% |
@@ -52,6 +55,61 @@ quaternion (x, y, z, w), and the 29 body joints. It needs only NumPy.
 python export_motions.py --source ../../../data/MOTIF/retarget/gmr \
   --output ../../../outputs/tracking/gmr_csv
 ```
+
+## Play a reference motion in simulation
+
+After [setup](#setup), extract `motif_retarget.zip` into the repository's
+`data/` directory. From `pipelines/tracking/supermimic/`, export a single
+Unitree G1 reference and download the policy into the SuperMimic checkout.
+This keeps both files visible inside the upstream Docker container.
+
+```sh
+supermimic_root="${SUPERMIMIC_ROOT:-third_party/supermimic_vibed}"
+preview_dir="$supermimic_root/data/motif_preview"
+mkdir -p "$preview_dir"
+
+python export_motions.py --source ../../../data/MOTIF/retarget/ours \
+  --ids 00021 --output "$preview_dir/references"
+
+curl -fL https://github.com/kyungrokrho/motif_dataset/releases/download/supermimic-motif-50k/supermimic-motif-g1-50k.pt \
+  -o "$preview_dir/supermimic-motif-g1-50k.pt"
+```
+
+Run the commands below from the SuperMimic checkout using its Isaac Lab Python
+environment. With the upstream Docker setup, enter the running container with
+`docker exec -it supermimic bash` and run them from `/workspace/supermimic`.
+
+```sh
+python supermimic/evaluate.py --run_dir data/motif_preview \
+  --ckpt data/motif_preview/supermimic-motif-g1-50k.pt \
+  --motion_dir data/motif_preview/references \
+  --record data/motif_preview/rollout.npz
+
+MUJOCO_GL=egl python tools/render.py \
+  data/motif_preview/rollout.npz data/motif_preview/rollout.mp4 \
+  --clips 00021 --seconds 10
+```
+
+The evaluator resamples the reference from 30 Hz to 50 Hz and runs the policy
+in Isaac Lab with MuJoCo-Warp. The MP4 shows the simulated G1 as a solid robot
+and the reference as a translucent overlay. Rendering requires FFmpeg. Use
+the same clip ID in `--ids` and `--clips` to preview another motion.
+
+## VR teleoperation
+
+For a working VR simulation baseline, follow NVIDIA's GEAR-SONIC instructions
+to set up a PICO headset and run the MuJoCo sim-to-sim loop with SONIC's own
+checkpoint and pose streamer. [PICO setup](https://nvlabs.github.io/GR00T-WholeBodyControl/getting_started/vr_teleop_setup.html)
+· [PICO whole-body teleoperation in simulation](https://nvlabs.github.io/GR00T-WholeBodyControl/tutorials/vr_wholebody_teleop.html#step-by-step-teleop-in-sim)
+
+Using the MOTIF checkpoint with a live stream requires a SuperMimic adapter.
+The adapter would retarget incoming poses to the 29-DoF G1 reference format,
+build SuperMimic's observation history and reference goals, and run the
+policy at 50 Hz. The released policy uses a future reference window of
+approximately 0.9 seconds, so the adapter would also need buffering or
+predicted reference poses. The MOTIF release supports prerecorded references
+in simulation. Live VR and physical G1 deployment with these weights require
+separate integration and validation.
 
 ## Train
 
