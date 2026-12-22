@@ -4,6 +4,23 @@ One SuperMimic policy is trained per retargeting method on all of its clips
 and evaluated on every clip. The code is
 [supermimic_vibed](https://github.com/zita-ch/supermimic_vibed) with a patch.
 
+## MOTIF-trained G1 checkpoint
+
+The [SuperMimic MOTIF 50k release](https://github.com/kyungrokrho/motif_dataset/releases/tag/supermimic-motif-50k)
+provides the policy for the 29-DoF Unitree G1 after 50,000 training iterations.
+Training used only the 7,620 MOTIF clips retargeted with T-pose continuation.
+The checkpoint contains the policy weights and inference settings.
+
+| BONES-SEED evaluation backend | Completed rollouts | Completion |
+| --- | ---: | ---: |
+| Isaac Lab (Newton/MuJoCo-Warp) | 4,910 / 5,000 | 98.20% |
+| Native MuJoCo 3.15 | 4,853 / 5,000 | 97.06% |
+
+Both evaluations used the same 5,000 entries (4,809 unique prop-free
+references), flat ground, and 50 Hz control. Each rollout started at the
+first reference frame without reset noise. Completion required reaching the
+final frame within the pelvis height and tilt thresholds described below.
+
 ## Setup
 
 ```sh
@@ -60,12 +77,22 @@ All other settings are the defaults of supermimic_vibed.
 
 ## Evaluate
 
+After setup, evaluate the published checkpoint on a folder of exported
+motion CSVs.
+
 ```sh
+mkdir -p ../../../weights
+curl -fL https://github.com/kyungrokrho/motif_dataset/releases/download/supermimic-motif-50k/supermimic-motif-g1-50k.pt \
+  -o ../../../weights/supermimic-motif-g1-50k.pt
+
 python evaluate_tracking.py \
-  --ckpt third_party/supermimic_vibed/logs/motif_gmr/ckpt_050000.pt \
+  --ckpt ../../../weights/supermimic-motif-g1-50k.pt \
   --motion_dir ../../../outputs/tracking/gmr_csv \
-  --output_dir ../../../outputs/tracking/gmr_eval --num_envs 64 --lazy_ref_bodies
+  --output_dir ../../../outputs/tracking/motif_50k_eval --num_envs 64 --lazy_ref_bodies
 ```
+
+For a checkpoint from a local training run, pass its path to `--ckpt` and
+choose a separate `--output_dir`.
 
 Every clip is rolled out once from its first frame at 50 Hz on flat terrain
 with the deterministic policy, without noise or domain randomization. A clip
