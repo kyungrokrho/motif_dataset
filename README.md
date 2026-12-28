@@ -18,14 +18,14 @@ with Integrated Fingers**.
 
 ## TODO
 
-- ✅ ~~Release the paper on arXiv~~
-- ✅ ~~Release the original motions (about 65 hours) in BVH and SMPL-X with finger articulation~~
-- ✅ ~~Release English captions~~
-- ✅ ~~Release motions retargeted to the Unitree G1~~
-- ✅ ~~Release code for SMPL-X conversion, retargeting, captioning, text-to-motion, and tracking~~
-- ⬜ Release left-right mirrored motions, bringing the total to about 130 hours
-- ⬜ Release object data for object-interaction motions
-- ⬜ Release scene data for scene-interaction motions
+- [x] ~~Release the paper on arXiv~~
+- [x] ~~Release the original motions (about 65 hours) in BVH and SMPL-X with finger articulation~~
+- [x] ~~Release English captions~~
+- [x] ~~Release motions retargeted to the Unitree G1~~
+- [x] ~~Release code for SMPL-X conversion, retargeting, captioning, text-to-motion, and tracking~~
+- [ ] Release left-right mirrored motions, bringing the total to about 130 hours
+- [ ] Release object data for object-interaction motions
+- [ ] Release scene data for scene-interaction motions
 
 ## Environment setup
 
