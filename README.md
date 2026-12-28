@@ -81,6 +81,14 @@ uv run motif-inspect --data-root data/MOTIF --split test --motion-id 00021
 4. [Text-to-motion training](docs/text_to_motion.md). Prepare training features, train the models, and generate motion from text.
 5. [Motion tracker training](pipelines/tracking/). Train and evaluate Unitree G1 motion tracking policies.
 
+## License
+
+The MOTIF dataset is covered by the
+[MOTIF Dataset License](https://motifdataset.github.io/license/). It is free to
+use for research and, with registration, for commercial work, including model
+training. You may not sell or redistribute the dataset. SMPL-X and Unitree G1
+files are for non-commercial use only.
+
 ## Citation
 
 ```bibtex
@@ -94,11 +102,3 @@ uv run motif-inspect --data-root data/MOTIF --split test --motion-id 00021
   url           = {https://arxiv.org/abs/2612.28923}
 }
 ```
-
-## License
-
-The MOTIF dataset is covered by the
-[MOTIF Dataset License](https://motifdataset.github.io/license/). It is free to
-use for research and, with registration, for commercial work, including model
-training. You may not sell or redistribute the dataset. SMPL-X and Unitree G1
-files are for non-commercial use only.
