@@ -1,5 +1,11 @@
 # MOTIF
 
+[📄 Paper](https://arxiv.org/abs/2612.28923) ·
+[🌐 Project website](https://motifdataset.github.io/) ·
+[📦 Dataset downloads](https://motifdataset.github.io/snu-aril-motif-download/)
+
+[![Unitree G1 robots performing MOTIF motions](assets/motif_teaser.gif)](https://motifdataset.github.io/)
+
 MOTIF is an optical motion capture dataset for humanoid robotics. It combines
 whole-body motion and detailed finger articulation with English captions and
 motions retargeted to the Unitree G1. Its 7,620 clips span locomotion, dance,
@@ -10,8 +16,16 @@ plain versions.
 This repository accompanies **MOTIF: A Language-Annotated Motion Capture Dataset
 with Integrated Fingers**.
 
-[Project website](https://motifdataset.github.io/) ·
-[Dataset downloads](https://motifdataset.github.io/snu-aril-motif-download/)
+## TODO
+
+- [x] Release the paper on arXiv
+- [x] Release the original motions (about 65 hours) in BVH and SMPL-X with finger articulation
+- [x] Release English captions
+- [x] Release motions retargeted to the Unitree G1
+- [x] Release code for SMPL-X conversion, retargeting, captioning, text-to-motion, and tracking
+- [ ] Release left-right mirrored motions, bringing the total to about 130 hours
+- [ ] Release object data for object-interaction motions
+- [ ] Release scene data for scene-interaction motions
 
 ## Environment setup
 
@@ -66,3 +80,17 @@ uv run motif-inspect --data-root data/MOTIF --split test --motion-id 00021
 3. [Caption generation](docs/captioning.md). Generate short, detailed, and plain captions from motion renders.
 4. [Text-to-motion training](docs/text_to_motion.md). Prepare training features, train the models, and generate motion from text.
 5. [Motion tracker training](pipelines/tracking/). Train and evaluate Unitree G1 motion tracking policies.
+
+## Citation
+
+```bibtex
+@misc{bae2026motif,
+  title         = {{MOTIF}: A Language-Annotated Motion Capture Dataset with Integrated Fingers},
+  author        = {Bae, Jooyoung and Rho, Kyung-Rok and Lee, Chaeyoung and Kim, Seong-Woo},
+  year          = {2026},
+  eprint        = {2612.28923},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.RO},
+  url           = {https://arxiv.org/abs/2612.28923}
+}
+```
